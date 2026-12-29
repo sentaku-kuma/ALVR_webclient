@@ -11,6 +11,13 @@ import android.webkit.WebView;
  */
 public class AlvrClientBridge {
 
+    /** USB-side IMU operations owned by the Activity. Called on the JavaScript bridge thread. */
+    interface ImuHost {
+        void ensureImuRelay();
+        String getImuStatus();
+    }
+
+    private final ImuHost                 imuHost;
     private final DisplayMessageBroker    broker;
     private final ImuRelayManager         imuRelayManager;
     private final DualSenseInputProcessor dsInputProcessor;
@@ -21,7 +28,9 @@ public class AlvrClientBridge {
                             ImuRelayManager imuRelayManager,
                             DualSenseInputProcessor dsInputProcessor,
                             WebView webView,
-                            AlvrAudioBridge audioBridge) {
+                            AlvrAudioBridge audioBridge,
+                            ImuHost imuHost) {
+        this.imuHost          = imuHost;
         this.broker           = broker;
         this.imuRelayManager  = imuRelayManager;
         this.dsInputProcessor = dsInputProcessor;
@@ -63,12 +72,23 @@ public class AlvrClientBridge {
 
     /**
      * Called by client.js when the ALVR server tracking WebSocket opens (user pressed Connect).
-     * Resumes HID polling so the IMU device starts forwarding data to the server.
+     * Resumes HID polling so the IMU device starts forwarding data to the server,
+     * and looks for the XR device again if the relay is not running.
      */
     @JavascriptInterface
     public void onServerConnect() {
         imuRelayManager.resumeStreaming();
+        imuHost.ensureImuRelay();
         dsInputProcessor.resumeStreaming();
+    }
+
+    /**
+     * Returns why IMU data may be missing: {@code camera_permission_required},
+     * {@code no_device}, {@code permission_required}, {@code not_running} or {@code running}.
+     */
+    @JavascriptInterface
+    public String getImuStatus() {
+        return imuHost.getImuStatus();
     }
 
     /**

@@ -244,6 +244,59 @@ function showImuMode(mode) {
 }
 
 // ---------------------------------------------------------------------------
+// Native IMU monitor (Android app)
+// ---------------------------------------------------------------------------
+
+const IMU_NO_DATA_WARNING_MS = 3000;
+const IMU_WARNINGS = {
+  no_device: 'XR glasses are not recognized. Unplug and replug the glasses.',
+  usb_permission_required: 'USB permission is required to access the glasses. Unplug and replug the glasses, then allow access.',
+  camera_permission_required: 'Camera permission is required to access the glasses. Allow it in the Android app settings, then reconnect.',
+};
+const IMU_WARNING_DEFAULT = 'No data from the XR glasses IMU. Unplug and replug the glasses.';
+
+let _imuMonitorId = null;
+let _lastNativeImuMs = 0;
+
+function startNativeImuMonitor() {
+  stopNativeImuMonitor();
+  _lastNativeImuMs = 0;
+  let waitingSince = performance.now();
+  let receiving = false;
+  _imuMonitorId = setInterval(() => {
+    const now = performance.now();
+    // No IMU data is expected while no server is connected (HID polling is paused).
+    if (!_imuStreamingEnabled) waitingSince = now;
+    const missing = _imuStreamingEnabled &&
+      now - Math.max(_lastNativeImuMs, waitingSince) >= IMU_NO_DATA_WARNING_MS;
+    if (missing) {
+      const status = window.AlvrNativeBridge.getImuStatus?.();
+      showImuWarning(IMU_WARNINGS[status] ?? IMU_WARNING_DEFAULT);
+      showImuMode('Native Bridge (no data)');
+      if (receiving !== null) log(`[IMU] No head tracking data (status=${status})`);
+      receiving = null;
+    } else if (_lastNativeImuMs > waitingSince || !_imuStreamingEnabled) {
+      showImuWarning('');
+      showImuMode('Native Bridge');
+      receiving = true;
+    }
+  }, 1000);
+}
+
+function stopNativeImuMonitor() {
+  clearInterval(_imuMonitorId);
+  _imuMonitorId = null;
+  showImuWarning('');
+}
+
+function showImuWarning(message) {
+  const el = $('imu-warning');
+  if (!el || el.textContent === message) return;
+  el.textContent = message;
+  el.hidden = !message;
+}
+
+// ---------------------------------------------------------------------------
 // DualSense (WebHID and Android native bridge)
 // ---------------------------------------------------------------------------
 
@@ -359,6 +412,7 @@ async function disconnect() {
   videoDecoder?.close();
   videoDecoder = null;
   $('video-error').hidden = true;
+  clearVideoStall();
   // Notify the receiver to close the video stream and restore its overlay.
   sendToReceiver(JSON.stringify({ type: 'disconnect' }));
   presentationRequested = false;
@@ -369,6 +423,7 @@ async function disconnect() {
 
   // Stop IMU forwarding immediately (trackingWs.onclose is async).
   _imuStreamingEnabled = false;
+  stopNativeImuMonitor();
   // Pause HID polling in the native app immediately (before trackingWs.onclose fires).
   window.AlvrNativeBridge?.onServerDisconnect?.();
 
@@ -439,6 +494,7 @@ async function setupImuSource() {
       // to receive timestamps from two unrelated clock domains, producing the
       // anomalous ts=54062ms jumps visible in the dashboard log.
       const nowMs = performance.now();
+      _lastNativeImuMs = nowMs;
       const tsNs = BigInt(Math.floor(nowMs * 1e6));
 
       // Suppress the tracking heartbeat while the device is actively sending.
@@ -461,6 +517,7 @@ async function setupImuSource() {
       }
     };
     showImuMode('Native Bridge');
+    startNativeImuMonitor();
     return;
   }
 
@@ -1808,6 +1865,10 @@ if (RECEIVER_CHANNEL) {
       log(`[Receiver] ${e.data.msg}`);
     } else if (e.data?.type === 'receiver_stats') {
       submitReceiverStats(e.data.stats);
+    } else if (e.data?.type === 'video_stall') {
+      showVideoStall(e.data.seconds);
+    } else if (e.data?.type === 'video_resumed') {
+      clearVideoStall();
     } else if (e.data?.type === 'request_idr') {
       // When the receiver sets force:true it has already applied its own rate
       // limit.  Bypass our 1 s cooldown so the IDR is not suppressed — otherwise
@@ -1825,10 +1886,30 @@ window.alvrClientOnMessage = function(jsonStr) {
   if (msg?.type === 'log') log(`[Receiver] ${msg.msg}`);
   if (msg?.type === 'ready') onReceiverReady();
   if (msg?.type === 'receiver_stats') submitReceiverStats(msg.stats);
+  if (msg?.type === 'video_stall') showVideoStall(msg.seconds);
+  if (msg?.type === 'video_resumed') clearVideoStall();
   if (msg?.type === 'request_idr') {
     requestIdr('receiver frame-drop', msg.force === true);
   }
 };
+
+let _videoStallExpiry = null;
+
+// receiver.js repeats 'video_stall' every second, so silence means it is gone.
+function showVideoStall(seconds) {
+  if (_sessionState === 'disconnecting' || _sessionState === 'idle') return;
+  const el = $('video-warning');
+  el.textContent = `No video from the PC for ${seconds} s, so the picture on the glasses is frozen ` +
+    '(this alone does not mean head tracking stopped). Check SteamVR on the PC and restart it if it is not responding.';
+  el.hidden = false;
+  clearTimeout(_videoStallExpiry);
+  _videoStallExpiry = setTimeout(clearVideoStall, 3000);
+}
+
+function clearVideoStall() {
+  clearTimeout(_videoStallExpiry);
+  $('video-warning').hidden = true;
+}
 
 /** Sends an arbitrary JSON string to receiver.js. */
 function sendToReceiver(jsonStr) {

@@ -214,6 +214,7 @@ function handleInitMessage(msg) {
     _clientTimeOriginMs = typeof msg.clientTimeOrigin === 'number' ? msg.clientTimeOrigin : null;
     _statsFrameCount = 0;
     showOverlay('Waiting for video stream…');
+    startStallMonitor();
     initCanvas();
     // Use WebTransport video when available; fall back to WebSocket.
     if (_wtVideoUrl && _wtVideoFp && typeof WebTransport !== 'undefined') {
@@ -235,6 +236,7 @@ function handleInitMessage(msg) {
       _wtVideoSession = null;
     }
     stopWatchdog(); // Stop IDR requests immediately on disconnect.
+    stopStallMonitor();
 
     // Close WebSocket video if active.
     if (videoWs) {
@@ -410,6 +412,63 @@ function startWatchdog() {
 function stopWatchdog() {
   clearInterval(_watchdogTimer);
   _watchdogTimer = null;
+}
+
+// ── Video stall notice ──────────────────────────────────────────────────────
+// A frozen picture looks like broken head tracking, so say that video stopped.
+// Separate from the watchdog, which only runs while a decoder exists and so
+// misses a session that never receives its first frame.
+const VIDEO_STALL_MS = 3000;
+let _lastVideoFrameMs = 0;
+let _videoStalled = false;
+let _stallTimer = null;
+
+function postStallMessage(msg) {
+  if (IS_NATIVE_APP) {
+    try { window.AlvrNativeBridge.postToClient(JSON.stringify(msg)); } catch (_) {}
+  } else if (channel) {
+    try { channel.postMessage(msg); } catch (_) {}
+  }
+}
+
+function setStallBanner(visible) {
+  const banner = document.getElementById('stall-banner');
+  if (banner) banner.hidden = !visible;
+}
+
+function startStallMonitor() {
+  stopStallMonitor();
+  _lastVideoFrameMs = performance.now();
+  _stallTimer = setInterval(() => {
+    const silentMs = performance.now() - _lastVideoFrameMs;
+    if (silentMs < VIDEO_STALL_MS) return;
+    if (!_videoStalled) {
+      _videoStalled = true;
+      setStallBanner(true);
+      rlog(`[WARN] No video from the PC for ${(silentMs / 1000).toFixed(1)}s`);
+    }
+    // Repeated so the client's warning expires if this page goes away.
+    postStallMessage({ type: 'video_stall', seconds: Math.round(silentMs / 1000) });
+  }, 1000);
+}
+
+function stopStallMonitor() {
+  clearInterval(_stallTimer);
+  _stallTimer = null;
+  if (_videoStalled) {
+    _videoStalled = false;
+    setStallBanner(false);
+    postStallMessage({ type: 'video_resumed' });
+  }
+}
+
+function noteVideoFrameForStall() {
+  _lastVideoFrameMs = performance.now();
+  if (!_videoStalled) return;
+  _videoStalled = false;
+  setStallBanner(false);
+  postStallMessage({ type: 'video_resumed' });
+  rlog('Video from the PC resumed');
 }
 
 // ── Latency statistics for the server's bitrate control ─────────────────────
@@ -701,6 +760,7 @@ async function _handleWtVideoStream(streamReadable, generation) {
 
     _wsVideoFrameCount++;
     _wsStreamStarted = true;
+    noteVideoFrameForStall();
 
     const idLo = (payload[0] | (payload[1] << 8) | (payload[2] << 16) | (payload[3] << 24)) >>> 0;
     const idHi = (payload[4] | (payload[5] << 8) | (payload[6] << 16) | (payload[7] << 24)) >>> 0;
@@ -879,6 +939,7 @@ function openVideoWs(wsUrl, generation = _videoGeneration) {
     // Count every binary frame for the watchdog.
     _wsVideoFrameCount++;
     _wsStreamStarted = true;
+    noteVideoFrameForStall();
 
     // Parse 8-byte little-endian timestamp. >>> 0 ensures unsigned 32-bit.
     const tsLo = (buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24)) >>> 0;
@@ -934,6 +995,7 @@ window.addEventListener('pagehide', () => {
   _wtVideoUrl = null;
   _wsVideoUrl = null;
   stopWatchdog();
+  stopStallMonitor();
   if (_wtVideoSession) {
     try { _wtVideoSession.close(); } catch (_) {}
     _wtVideoSession = null;

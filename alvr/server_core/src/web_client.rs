@@ -92,6 +92,8 @@ const WT_CAP_INCREASE_FACTOR: f32 = 1.05;
 const WT_MIN_CAP_BPS: f32 = 2e6;
 /// Minimum interval between server-originated IDR requests for one session.
 const WT_SERVER_IDR_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+/// A connected video session without encoder frames for this long is reported.
+const VIDEO_STALL_WARNING_DELAY: Duration = Duration::from_secs(2);
 
 /// Default port for the Web Client server (distinct from dashboard port 8082).
 pub const WEB_CLIENT_DEFAULT_PORT: u16 = 8083;
@@ -488,12 +490,14 @@ fn websocket_video(
                     // Stream binary video frames, and also watch for late-arriving
                     // decoder config (common when the Web Client is the very first
                     // client connection and SteamVR hasn't started rendering yet).
+                    let mut stall = VideoStallMonitor::new();
                     loop {
                         tokio::select! {
                             // ---- Video frame from encoder ----
                             frame = rx.recv() => {
                                 match frame {
                                     Ok((header, payload)) => {
+                                        stall.on_frame();
                                         let msg = encode_video_frame(&header, &payload);
                                         if ws.send(protocol::Message::Binary(msg)).await.is_err() {
                                             break;
@@ -538,6 +542,10 @@ fn websocket_video(
                                     // Pings are answered by tungstenite on the next write.
                                     Some(Ok(_)) => {}
                                 }
+                            }
+
+                            _ = tokio::time::sleep_until(stall.deadline()), if !stall.reported => {
+                                stall.report()
                             }
                         }
                     }
@@ -2169,6 +2177,45 @@ async fn handle_wt_button_stream(
     }
 }
 
+/// Detects the encoder ceasing to feed a video session (e.g. a hung SteamVR
+/// compositor), which is otherwise silent in the log.  Warns once per outage.
+struct VideoStallMonitor {
+    last_frame: tokio::time::Instant,
+    reported: bool,
+}
+
+impl VideoStallMonitor {
+    fn new() -> Self {
+        Self {
+            last_frame: tokio::time::Instant::now(),
+            reported: false,
+        }
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        self.last_frame + VIDEO_STALL_WARNING_DELAY
+    }
+
+    fn on_frame(&mut self) {
+        if self.reported {
+            info!(
+                "Web Client video: encoder frames resumed after {:.1}s",
+                self.last_frame.elapsed().as_secs_f32()
+            );
+        }
+        *self = Self::new();
+    }
+
+    fn report(&mut self) {
+        self.reported = true;
+        warn!(
+            "Web Client video: no frames from the encoder for {}s while a client is connected. \
+             SteamVR may not be rendering or its compositor may have hung.",
+            VIDEO_STALL_WARNING_DELAY.as_secs()
+        );
+    }
+}
+
 /// Handle a `/wt/video` WebTransport session opened by receiver.js.
 ///
 /// ## Server → Client
@@ -2253,12 +2300,15 @@ async fn handle_wt_video_session(
         info!("WebTransport: video — no decoder config yet (waiting for SteamVR)");
     }
 
+    let mut stall = VideoStallMonitor::new();
+
     loop {
         tokio::select! {
             // ── Video frame from the encoder ──────────────────────────────
             frame = rx.recv() => {
                 match frame {
                     Ok((header, payload)) => {
+                        stall.on_frame();
                         let now = tokio::time::Instant::now();
 
                         // Collect finished sends.
@@ -2427,6 +2477,8 @@ async fn handle_wt_video_session(
                 info!("WebTransport: video connection closed: {close_error}");
                 break;
             }
+
+            _ = tokio::time::sleep_until(stall.deadline()), if !stall.reported => stall.report(),
         }
     }
 

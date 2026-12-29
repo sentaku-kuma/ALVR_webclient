@@ -10,6 +10,7 @@ import android.hardware.usb.UsbManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 import android.webkit.WebView;
 
@@ -27,6 +28,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class ImuRelayManager {
 
     private static final String TAG = "ImuRelayManager";
+
+    private static final int  OPEN_ATTEMPTS         = 3;
+    private static final long OPEN_RETRY_DELAY_MS   = 500;
+    private static final long NO_DATA_TIMEOUT_MS    = 2000;
+    private static final int  MAX_RECOVERY_ATTEMPTS = 6;
+    private static final int  REOPEN_EVERY_ATTEMPTS = 3;
 
     private final Context       context;
     private final Handler       mainHandler = new Handler(Looper.getMainLooper());
@@ -81,6 +88,7 @@ public class ImuRelayManager {
     public void startRelay(UsbDevice device) {
         if (running.getAndSet(true)) return;
         this.usbDevice = device;
+        paused = false;
         if (!wakeLock.isHeld()) wakeLock.acquire(30 * 60 * 1000L); // max 30 min
         relayThread = new Thread(this::relayLoop, "imu-relay");
         relayThread.start();
@@ -201,25 +209,14 @@ public class ImuRelayManager {
             Log.i(TAG, "IMU device: " + deviceType.name());
 
             // 2. Open USB device
-            if (!openUsb()) {
+            if (!openUsbWithRetry()) {
                 Log.e(TAG, "Failed to open USB device");
                 running.set(false);
                 return;
             }
 
             // 3. Device-specific initialisation
-            if (deviceType.family == XrGlassesDevice.DeviceFamily.VITURE) {
-                sendVitureImu(true);
-            } else if (deviceType.family == XrGlassesDevice.DeviceFamily.VITURE_PRO_2) {
-                vitureParser.resetPro2();
-                sendViturePro2Imu(true);
-            } else if (deviceType.family == XrGlassesDevice.DeviceFamily.XREAL) {
-                xrealParser.reset();
-                sendXrealImuStart();
-            } else if (deviceType.family == XrGlassesDevice.DeviceFamily.RAYNEO) {
-                rayneoParser.reset();
-                sendRayneoImuStart();
-            }
+            startDeviceImu();
 
             // 4. Polling loop
             // Poll all discovered IN endpoints round-robin.
@@ -231,8 +228,10 @@ public class ImuRelayManager {
             // bulkTransfer() never returns -1 due to buffer overflow.  XREAL Air 2 Ultra
             // has maxPacketSize=512 on its IMU interrupt endpoint; using a 64-byte buffer
             // against a 512-byte endpoint causes every transfer to fail with result=-1.
+            // Poll a private copy: stopRelay() clears allInEndpoints from another thread.
+            List<UsbEndpoint> inEndpoints = inEndpointSnapshot();
             int maxPktSize = 64;
-            for (UsbEndpoint inEp : allInEndpoints) {
+            for (UsbEndpoint inEp : inEndpoints) {
                 if (inEp.getMaxPacketSize() > maxPktSize) maxPktSize = inEp.getMaxPacketSize();
             }
             byte[] buf = new byte[maxPktSize];
@@ -248,7 +247,8 @@ public class ImuRelayManager {
                 perTimeout = XrGlassesDevice.VITURE_POLL_TIMEOUT_MS;
             }
 
-            int epCount = allInEndpoints.size();
+            long lastPacketMs     = SystemClock.elapsedRealtime();
+            int  recoveryAttempts = 0;
 
             long packetCount   = 0;
             long noDataCount   = 0;
@@ -272,14 +272,37 @@ public class ImuRelayManager {
                         }
                     }
                     if (!running.get()) break;
+                    lastPacketMs     = SystemClock.elapsedRealtime();
+                    recoveryAttempts = 0;
                 }
 
-                UsbEndpoint ep = allInEndpoints.get(epIdx);
-                epIdx = (epIdx + 1) % epCount;
+                if (recoveryAttempts < MAX_RECOVERY_ATTEMPTS
+                        && SystemClock.elapsedRealtime() - lastPacketMs >= NO_DATA_TIMEOUT_MS) {
+                    recoveryAttempts++;
+                    Log.w(TAG, "No IMU data for " + NO_DATA_TIMEOUT_MS + " ms; recovery attempt "
+                            + recoveryAttempts + "/" + MAX_RECOVERY_ATTEMPTS);
+                    if (recoveryAttempts % REOPEN_EVERY_ATTEMPTS == 0) {
+                        closeUsb();
+                        if (!openUsbWithRetry()) {
+                            Log.e(TAG, "Failed to reopen USB device");
+                            break;
+                        }
+                        inEndpoints = inEndpointSnapshot();
+                        epIdx = 0;
+                    }
+                    if (!paused) startDeviceImu();
+                    lastPacketMs = SystemClock.elapsedRealtime();
+                }
+
+                UsbDeviceConnection conn = usbConnection;
+                if (conn == null || inEndpoints.isEmpty()) break;  // closed by stopRelay()
+                epIdx %= inEndpoints.size();
+                UsbEndpoint ep = inEndpoints.get(epIdx);
+                epIdx++;
 
                 // UsbDeviceConnection has no interruptTransfer(); bulkTransfer() works
                 // for both Bulk and Interrupt endpoints on Android.
-                int transferred = usbConnection.bulkTransfer(ep, buf, buf.length, perTimeout);
+                int transferred = conn.bulkTransfer(ep, buf, buf.length, perTimeout);
 
                 if (transferred <= 0) {
                     noDataCount++;
@@ -335,24 +358,31 @@ public class ImuRelayManager {
                 }
 
                 packetCount++;
+                lastPacketMs     = SystemClock.elapsedRealtime();
+                recoveryAttempts = 0;
                 injectImuPacket(packet);
             }
 
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();  // stopRelay() during an open retry
         } catch (Exception e) {
             Log.e(TAG, "Relay loop error", e);
         } finally {
-            if (deviceType != null) {
-                if (deviceType.family == XrGlassesDevice.DeviceFamily.VITURE) {
-                    sendVitureImu(false);
-                } else if (deviceType.family == XrGlassesDevice.DeviceFamily.VITURE_PRO_2) {
-                    sendViturePro2Imu(false);
-                } else if (deviceType.family == XrGlassesDevice.DeviceFamily.XREAL) {
-                    sendXrealImuStop();
-                } else if (deviceType.family == XrGlassesDevice.DeviceFamily.RAYNEO) {
-                    sendRayneoImuStop();
+            // Locked so stopRelay() cannot null usbConnection between check and use.
+            synchronized (this) {
+                if (deviceType != null) {
+                    if (deviceType.family == XrGlassesDevice.DeviceFamily.VITURE) {
+                        sendVitureImu(false);
+                    } else if (deviceType.family == XrGlassesDevice.DeviceFamily.VITURE_PRO_2) {
+                        sendViturePro2Imu(false);
+                    } else if (deviceType.family == XrGlassesDevice.DeviceFamily.XREAL) {
+                        sendXrealImuStop();
+                    } else if (deviceType.family == XrGlassesDevice.DeviceFamily.RAYNEO) {
+                        sendRayneoImuStop();
+                    }
                 }
+                closeUsb();
             }
-            closeUsb();
             running.set(false);
             Log.i(TAG, "IMU relay stopped");
         }
@@ -377,6 +407,30 @@ public class ImuRelayManager {
     // -----------------------------------------------------------------------
     // USB helpers
     // -----------------------------------------------------------------------
+
+    private boolean openUsbWithRetry() throws InterruptedException {
+        for (int attempt = 1; running.get(); attempt++) {
+            if (openUsb()) return true;
+            if (attempt >= OPEN_ATTEMPTS) break;
+            Thread.sleep(OPEN_RETRY_DELAY_MS);
+        }
+        return false;
+    }
+
+    private void startDeviceImu() {
+        if (deviceType.family == XrGlassesDevice.DeviceFamily.VITURE) {
+            sendVitureImu(true);
+        } else if (deviceType.family == XrGlassesDevice.DeviceFamily.VITURE_PRO_2) {
+            vitureParser.resetPro2();
+            sendViturePro2Imu(true);
+        } else if (deviceType.family == XrGlassesDevice.DeviceFamily.XREAL) {
+            xrealParser.reset();
+            sendXrealImuStart();
+        } else if (deviceType.family == XrGlassesDevice.DeviceFamily.RAYNEO) {
+            rayneoParser.reset();
+            sendRayneoImuStart();
+        }
+    }
 
     /**
      * Opens the USB device and discovers all HID interfaces to claim.
@@ -507,7 +561,12 @@ public class ImuRelayManager {
         return true;
     }
 
-    private void closeUsb() {
+    private synchronized List<UsbEndpoint> inEndpointSnapshot() {
+        return new ArrayList<>(allInEndpoints);
+    }
+
+    // Synchronized: stopRelay() (main thread) and the relay thread both close.
+    private synchronized void closeUsb() {
         if (usbConnection != null) {
             for (UsbInterface iface : claimedInterfaces) {
                 usbConnection.releaseInterface(iface);

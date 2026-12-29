@@ -34,6 +34,25 @@
       justify-self: center;
     }
     #overlay.hidden { display: none; }
+    /* Shown over the frozen picture, once per eye. */
+    #stall-banner {
+      position: fixed;
+      top: 65%; left: 0;
+      width: 100%;
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      color: #ffb74d;
+      font-family: sans-serif;
+      font-size: 1.4rem;
+      z-index: 30;
+      pointer-events: none;
+    }
+    #stall-banner span {
+      justify-self: center;
+      padding: 0.3em 0.8em;
+      background: rgba(0, 0, 0, 0.8);
+    }
+    #stall-banner[hidden] { display: none; }
     .controller-indicator {
       position: fixed;
       top: 1.5vh;
@@ -61,6 +80,10 @@
   <div id="overlay">
     <span class="overlay-message">Waiting for video stream…</span>
     <span class="overlay-message">Waiting for video stream…</span>
+  </div>
+  <div id="stall-banner" role="alert" hidden>
+    <span>No video from PC</span>
+    <span>No video from PC</span>
   </div>
   <canvas id="render-canvas"></canvas>
   <img id="indicator-left"  class="controller-indicator" src="" alt="" />

@@ -7,6 +7,7 @@ import android.os.Bundle;
 import android.util.Log;
 import android.view.Display;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.WebView;
 
@@ -62,6 +63,23 @@ public class XrDisplayPresentation extends Presentation {
     @Override
     public void onStop() {
         super.onStop();
-        broker.setReceiverWebView(null);
+        destroyReceiver();
+    }
+
+    // A detached WebView keeps running its JavaScript, so the old receiver would
+    // keep its own video session open next to the new one until it is destroyed.
+    private void destroyReceiver() {
+        WebView webView = receiverWebView;
+        if (webView == null) return;
+        receiverWebView = null;
+        broker.clearReceiverWebView(webView);
+        webView.evaluateJavascript(
+                "window.alvrReceiverOnMessage && window.alvrReceiverOnMessage('{\"type\":\"disconnect\"}')",
+                null);
+        if (webView.getParent() instanceof ViewGroup) {
+            ((ViewGroup) webView.getParent()).removeView(webView);
+        }
+        webView.destroy();
+        Log.i(TAG, "Receiver WebView destroyed");
     }
 }

@@ -22,6 +22,11 @@ public class DisplayMessageBroker {
     public void setClientWebView(WebView v)   { clientWebView   = v; }
     public void setReceiverWebView(WebView v) { receiverWebView = v; }
 
+    /** Detaches {@code v} unless a newer receiver has already replaced it. */
+    public void clearReceiverWebView(WebView v) {
+        if (receiverWebView == v) receiverWebView = null;
+    }
+
     /**
      * Called from client.js; delivers a message to receiver.js.
      *

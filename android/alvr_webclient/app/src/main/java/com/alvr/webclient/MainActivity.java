@@ -43,7 +43,7 @@ import java.util.List;
  *   3. Show XrDisplayPresentation when a secondary display is found
  *   4. Handle USB attach/detach events and start ImuRelayManager
  */
-public class MainActivity extends AppCompatActivity {
+public class MainActivity extends AppCompatActivity implements AlvrClientBridge.ImuHost {
 
     private static final String TAG = "MainActivity";
     private static final String ACTION_USB_PERMISSION =
@@ -84,7 +84,9 @@ public class MainActivity extends AppCompatActivity {
         public void onDisplayRemoved(int displayId) {
             Log.i(TAG, "Display removed: " + displayId);
             runOnUiThread(() -> {
-                if (xrPresentation != null && xrPresentation.isShowing()) {
+                // Only the Presentation on the removed display: another one may be in use.
+                if (xrPresentation != null
+                        && xrPresentation.getDisplay().getDisplayId() == displayId) {
                     xrPresentation.dismiss();
                     xrPresentation = null;
                 }
@@ -125,8 +127,8 @@ public class MainActivity extends AppCompatActivity {
                 UsbDevice device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
                 handleUsbAttach(device);
             } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
-                Log.i(TAG, "USB device detached");
-                imuRelayManager.stopRelay();
+                UsbDevice device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+                handleUsbDetach(device);
             }
         }
     };
@@ -228,15 +230,7 @@ public class MainActivity extends AppCompatActivity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQUEST_CAMERA_PERMISSION) {
             for (int i = 0; i < permissions.length; i++) {
-                if (Manifest.permission.CAMERA.equals(permissions[i])) {
-                    if (grantResults[i] == PackageManager.PERMISSION_GRANTED) {
-                        Log.i(TAG, "Camera permission granted; scanning for connected USB XR devices");
-                        scanConnectedUsbDevices();
-                    } else {
-                        Log.w(TAG, "Camera permission denied; USB permission dialog may be blocked "
-                                + "for UVC devices (XREAL Air 2 Ultra)");
-                    }
-                } else if (Manifest.permission.RECORD_AUDIO.equals(permissions[i])) {
+                if (Manifest.permission.RECORD_AUDIO.equals(permissions[i])) {
                     if (grantResults[i] == PackageManager.PERMISSION_GRANTED) {
                         Log.i(TAG, "RECORD_AUDIO permission granted");
                     } else {
@@ -244,7 +238,52 @@ public class MainActivity extends AppCompatActivity {
                     }
                 }
             }
+            // CAMERA may have been granted earlier and therefore be absent from this request.
+            if (hasCameraPermission()) {
+                scanConnectedUsbDevices();
+            } else {
+                Log.w(TAG, "Camera permission denied; USB permission dialog may be blocked "
+                        + "for UVC devices (XREAL Air 2 Ultra)");
+            }
         }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Recover if the USB permission result was not delivered. Permission is deliberately
+        // not requested here: a denied dialog would reappear on every resume.
+        if (!imuRelayManager.isRunning()) {
+            UsbDevice device = findConnectedXrDevice();
+            UsbManager usbManager = (UsbManager) getSystemService(USB_SERVICE);
+            if (device != null && usbManager.hasPermission(device)) {
+                startImuRelay(device);
+            }
+        }
+    }
+
+    @Override
+    public void ensureImuRelay() {
+        runOnUiThread(() -> {
+            if (isDestroyed() || imuRelayManager.isRunning()) return;
+            pendingPermissionDevice = null;  // Connect is an explicit retry
+            scanConnectedUsbDevices();
+        });
+    }
+
+    @Override
+    public String getImuStatus() {
+        UsbDevice device = findConnectedXrDevice();
+        if (device == null) return "no_device";
+        UsbManager usbManager = (UsbManager) getSystemService(USB_SERVICE);
+        if (!usbManager.hasPermission(device)) return "usb_permission_required";
+        if (!hasCameraPermission()) return "camera_permission_required";
+        return imuRelayManager.isRunning() ? "running" : "not_running";
+    }
+
+    private boolean hasCameraPermission() {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED;
     }
 
     @Override
@@ -280,7 +319,7 @@ public class MainActivity extends AppCompatActivity {
         audioBridge = new AlvrAudioBridge();
         AlvrClientBridge clientBridge =
                 new AlvrClientBridge(broker, imuRelayManager, dsInputProcessor,
-                        primaryWebView, audioBridge);
+                        primaryWebView, audioBridge, this);
         primaryWebView.addJavascriptInterface(clientBridge, "AlvrNativeBridge");
 
         broker.setClientWebView(primaryWebView);
@@ -462,24 +501,57 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * Checks USB devices that are already connected at app startup.
+     * Checks USB devices that are already connected (app startup and server connect).
      * ACTION_USB_DEVICE_ATTACHED is not a sticky broadcast in modern Android, so when the
      * user starts the app manually while an XR device is already plugged in, neither
      * handleLaunchIntent() nor the dynamic usbStateReceiver will deliver the event.
      */
     private void scanConnectedUsbDevices() {
+        UsbDevice device = findConnectedXrDevice();
+        if (device == null) {
+            logConnectedUsbDevices();
+            return;
+        }
+        Log.i(TAG, "Found connected XR device: VID="
+                + String.format("0x%04X", device.getVendorId())
+                + " PID=" + String.format("0x%04X", device.getProductId()));
+        handleUsbAttach(device);
+    }
+
+    /** Returns the first supported XR device (only one is expected at a time), or null. */
+    private UsbDevice findConnectedXrDevice() {
+        UsbManager usbManager = (UsbManager) getSystemService(USB_SERVICE);
+        if (usbManager == null) return null;
+        for (UsbDevice device : usbManager.getDeviceList().values()) {
+            if (XrGlassesDevice.fromUsbIds(
+                    device.getVendorId(), device.getProductId()) != null) {
+                return device;
+            }
+        }
+        return null;
+    }
+
+    private void logConnectedUsbDevices() {
         UsbManager usbManager = (UsbManager) getSystemService(USB_SERVICE);
         if (usbManager == null) return;
+        StringBuilder ids = new StringBuilder();
         for (UsbDevice device : usbManager.getDeviceList().values()) {
-            XrGlassesDevice type = XrGlassesDevice.fromUsbIds(
-                    device.getVendorId(), device.getProductId());
-            if (type != null) {
-                Log.i(TAG, "Found already-connected XR device at startup: " + type.name()
-                        + " VID=" + String.format("0x%04X", device.getVendorId())
-                        + " PID=" + String.format("0x%04X", device.getProductId()));
-                handleUsbAttach(device);
-                break; // Only one XR device expected at a time
-            }
+            ids.append(String.format(" %04X:%04X", device.getVendorId(), device.getProductId()));
+        }
+        Log.w(TAG, "No supported XR USB device found; USB devices:"
+                + (ids.length() == 0 ? " none" : ids));
+    }
+
+    private void handleUsbDetach(UsbDevice device) {
+        if (device == null) return;
+        String name = device.getDeviceName();
+        Log.i(TAG, "USB device detached: " + name);
+        if (pendingPermissionDevice != null
+                && name.equals(pendingPermissionDevice.getDeviceName())) {
+            pendingPermissionDevice = null;
+        }
+        if (name.equals(imuRelayManager.getDeviceName())) {
+            imuRelayManager.stopRelay();
         }
     }
 
@@ -511,10 +583,12 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             pendingPermissionDevice = device;
+            // Mutable so the system can add EXTRA_DEVICE and EXTRA_PERMISSION_GRANTED.
+            // Android requires a mutable PendingIntent to wrap an explicit Intent.
             PendingIntent pi = PendingIntent.getBroadcast(
                     this, 0,
-                    new Intent(ACTION_USB_PERMISSION),
-                    PendingIntent.FLAG_IMMUTABLE);
+                    new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName()),
+                    PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             usbManager.requestPermission(device, pi);
             Log.d(TAG, "Requested USB permission for " + device.getDeviceName());
         }
@@ -533,9 +607,9 @@ public class MainActivity extends AppCompatActivity {
                     + "; ignoring duplicate attach event");
             return;
         }
-        if (imuRelayManager.isRunning()) {
-            imuRelayManager.stopRelay();
-        }
+        pendingPermissionDevice = null;
+        // Also joins a relay thread that ended on its own and may still be cleaning up.
+        imuRelayManager.stopRelay();
         imuRelayManager.startRelay(device);
         Log.i(TAG, "IMU relay started");
     }
