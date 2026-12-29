@@ -12,6 +12,7 @@ package com.alvr.webclient;
  *   VITURE One            VID=0x35CA PID=0x1011
  *   VITURE Pro            VID=0x35CA PID=0x101D
  *   VITURE Pro 2          VID=0x35CA PID=0x1301
+ *   VITURE Luma Ultra     VID=0x35CA PID=0x1101 / 0x1104 (optional SDK)
  *   RayNeo Air 3s Pro     VID=0x1BBB PID=0xAF50
  *   RayNeo Air 4 Pro      VID=0x1BBB PID=0xAF50
  */
@@ -25,9 +26,11 @@ public enum XrGlassesDevice {
     VITURE_ONE(0x35CA, 0x1011, DeviceFamily.VITURE),
     VITURE_PRO(0x35CA, 0x101D, DeviceFamily.VITURE),
     VITURE_PRO_2(0x35CA, 0x1301, DeviceFamily.VITURE_PRO_2),
+    VITURE_LUMA_ULTRA_1101(0x35CA, 0x1101, DeviceFamily.VITURE_LUMA),
+    VITURE_LUMA_ULTRA_1104(0x35CA, 0x1104, DeviceFamily.VITURE_LUMA),
     RAYNEO_AIR(0x1BBB, 0xAF50, DeviceFamily.RAYNEO);
 
-    public enum DeviceFamily { XREAL, VITURE, VITURE_PRO_2, RAYNEO }
+    public enum DeviceFamily { XREAL, VITURE, VITURE_PRO_2, VITURE_LUMA, RAYNEO }
 
     public final int vendorId;
     public final int productId;
@@ -42,7 +45,10 @@ public enum XrGlassesDevice {
     /** Returns the matching device or null if the VID/PID is not supported. */
     public static XrGlassesDevice fromUsbIds(int vendorId, int productId) {
         for (XrGlassesDevice d : values()) {
-            if (d.vendorId == vendorId && d.productId == productId) return d;
+            if (d.vendorId == vendorId && d.productId == productId
+                    && (d.family != DeviceFamily.VITURE_LUMA || BuildConfig.VITURE_LUMA_SDK)) {
+                return d;
+            }
         }
         return null;
     }

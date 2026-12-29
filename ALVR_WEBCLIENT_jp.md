@@ -147,6 +147,16 @@
 1. Android Studio で `ALVR_webclient/android/alvr_webclient` フォルダーを開きます。
 2. Build を実行します。
 
+#### VITURE Luma Ultra 対応（試験的）
+
+通常ビルドには VITURE SDK は含まれず、Luma Ultra は検出対象になりません。試験する場合は VITURE の Android SDK を別途取得・展開し、展開先直下に `include` と `android` があることを確認して、Android プロジェクトのディレクトリで次を実行します（Windows の例）。
+
+```powershell
+.\gradlew.bat "-PvitureSdkDir=C:\path\to\VITURE_Android_SDK" :app:assembleDebug
+```
+
+SDK 2.4.3 の `arm64-v8a` / `armeabi-v7a` を使用し、NDK と CMake が必要です。SDK 本体はこのリポジトリには含まれません。SDK の利用・APK の配布にあたっては、VITURE SDK および同梱コンポーネントのライセンス条件を各自確認してください。これは実験段階です。1 台の Android 端末で姿勢追跡と映像表示を確認しましたが、他の環境や長時間動作などは未検証です。
+
 ## 6. References
 
 - [dualsense-tester](https://github.com/daidr/dualsense-tester)

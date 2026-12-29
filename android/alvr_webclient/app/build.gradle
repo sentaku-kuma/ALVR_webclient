@@ -2,6 +2,24 @@ plugins {
     id 'com.android.application'
 }
 
+def vitureSdkPath = providers.gradleProperty('vitureSdkDir').orNull
+def vitureSdkDir = vitureSdkPath ? file(vitureSdkPath) : null
+if (vitureSdkDir != null) {
+    ['include/viture_glasses_provider.h', 'include/viture_device_carina.h',
+     'include/viture_macros_public.h'].each { name ->
+        if (!new File(vitureSdkDir, name).isFile()) {
+            throw new GradleException("Missing VITURE SDK file: ${name}")
+        }
+    }
+    ['arm64-v8a', 'armeabi-v7a'].each { abi ->
+        ['libglasses.so', 'libcarina_vio.so', 'libcloud_protocol.so', 'libusb-1.0.so'].each { name ->
+            if (!new File(vitureSdkDir, "android/${abi}/${name}").isFile()) {
+                throw new GradleException("Missing VITURE SDK library: ${abi}/${name}")
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Sync web client assets from the ALVR server directory before each build.
 // Source: webclient/ (contains client.js, audio-processor.js, …)
@@ -32,6 +50,31 @@ android {
         targetSdk 37
         versionCode 1
         versionName "1.0.0"
+        buildConfigField 'boolean', 'VITURE_LUMA_SDK', "${vitureSdkDir != null}"
+        manifestPlaceholders = [
+                xrDeviceFilter: vitureSdkDir != null
+                        ? '@xml/device_filter_viture_sdk' : '@xml/device_filter'
+        ]
+        if (vitureSdkDir != null) {
+            ndk {
+                abiFilters 'arm64-v8a', 'armeabi-v7a'
+            }
+            externalNativeBuild {
+                cmake {
+                    arguments "-DVITURE_SDK_DIR=${vitureSdkDir.absolutePath}"
+                    cppFlags '-std=c++17'
+                }
+            }
+        }
+    }
+
+    if (vitureSdkDir != null) {
+        sourceSets.main.jniLibs.srcDir new File(vitureSdkDir, 'android')
+        externalNativeBuild {
+            cmake {
+                path file('src/main/cpp/CMakeLists.txt')
+            }
+        }
     }
 
     buildTypes {
@@ -48,6 +91,7 @@ android {
 
     buildFeatures {
         viewBinding true
+        buildConfig true
     }
 }
 
@@ -60,4 +104,5 @@ dependencies {
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
     // WebView utilities
     implementation 'androidx.webkit:webkit:1.12.1'
+    testImplementation 'junit:junit:4.13.2'
 }

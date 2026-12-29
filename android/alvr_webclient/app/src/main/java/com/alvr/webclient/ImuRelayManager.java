@@ -58,6 +58,7 @@ public class ImuRelayManager {
     private final XrealImuParser  xrealParser  = new XrealImuParser();
     private final VitureImuParser vitureParser = new VitureImuParser();
     private final RayneoImuParser rayneoParser = new RayneoImuParser();
+    private final VitureLumaRelay lumaRelay;
 
     private PowerManager.WakeLock wakeLock;
     private Thread                relayThread;
@@ -71,6 +72,7 @@ public class ImuRelayManager {
         this.context = context.getApplicationContext();
         PowerManager pm = (PowerManager) this.context.getSystemService(Context.POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AlvrWebClient:ImuWakeLock");
+        lumaRelay = new VitureLumaRelay(this.context, this::injectLumaPacket);
     }
 
     /**
@@ -86,6 +88,12 @@ public class ImuRelayManager {
      * Does nothing if the relay is already running.
      */
     public void startRelay(UsbDevice device) {
+        XrGlassesDevice type = XrGlassesDevice.fromUsbIds(device.getVendorId(), device.getProductId());
+        if (type != null && type.family == XrGlassesDevice.DeviceFamily.VITURE_LUMA) {
+            if (!running.get()) lumaRelay.start(device);
+            return;
+        }
+        if (lumaRelay.isRunning()) return;
         if (running.getAndSet(true)) return;
         this.usbDevice = device;
         paused = false;
@@ -96,6 +104,7 @@ public class ImuRelayManager {
 
     /** Stops IMU polling and releases the USB connection. */
     public void stopRelay() {
+        lumaRelay.stop();
         running.set(false);
         paused = false;  // Unblock the relay thread if it is waiting
         synchronized (pauseLock) { pauseLock.notifyAll(); }
@@ -121,10 +130,12 @@ public class ImuRelayManager {
         }
     }
 
-    public boolean isRunning() { return running.get(); }
+    public boolean isRunning() { return running.get() || lumaRelay.isRunning(); }
 
     /** Returns the name of the currently relayed UsbDevice, or null if disconnected. */
     public String getDeviceName() {
+        String lumaName = lumaRelay.getDeviceName();
+        if (lumaName != null) return lumaName;
         UsbDevice d = usbDevice;
         return d != null ? d.getDeviceName() : null;
     }
@@ -143,6 +154,7 @@ public class ImuRelayManager {
      * Safe to call from any thread (including the JavascriptInterface thread).
      */
     public void pauseStreaming() {
+        lumaRelay.pauseStreaming();
         if (!running.get() || paused) return;  // Not running or already paused
         Log.i(TAG, "Streaming paused (server disconnected)");
         paused = true;
@@ -172,6 +184,7 @@ public class ImuRelayManager {
      * Safe to call from any thread.
      */
     public void resumeStreaming() {
+        lumaRelay.resumeStreaming();
         if (!running.get() || !paused) return;  // Not running or already streaming
         Log.i(TAG, "Streaming resumed (server connected)");
         if (deviceType != null) {
@@ -395,13 +408,18 @@ public class ImuRelayManager {
     private void injectImuPacket(ImuPacket pkt) {
         // ImuPacket has only public final fields, so Gson can serialise it directly.
         String json = gson.toJson(pkt);
-        mainHandler.post(() -> {
-            WebView wv = webView;
-            if (wv != null) {
-                wv.evaluateJavascript(
-                        "window.alvrOnImu && window.alvrOnImu(" + json + ")", null);
-            }
-        });
+        mainHandler.post(() -> deliverImuPacket(json));
+    }
+
+    private void injectLumaPacket(ImuPacket pkt) {
+        deliverImuPacket(gson.toJson(pkt));
+    }
+
+    private void deliverImuPacket(String json) {
+        WebView wv = webView;
+        if (wv != null) {
+            wv.evaluateJavascript("window.alvrOnImu && window.alvrOnImu(" + json + ")", null);
+        }
     }
 
     // -----------------------------------------------------------------------

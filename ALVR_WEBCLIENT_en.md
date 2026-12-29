@@ -147,6 +147,16 @@ This repository is a fork of [ALVR](https://github.com/alvr-org/ALVR), with the 
 1. Open the `ALVR_webclient/android/alvr_webclient` folder in Android Studio.
 2. Run the build.
 
+#### VITURE Luma Ultra support (Experimental)
+
+The normal build does not include the VITURE SDK or detect Luma Ultra. To experiment, obtain and extract the VITURE Android SDK separately, check that `include` and `android` are directly under the extracted directory, and run the following from the Android project directory (Windows example):
+
+```powershell
+.\gradlew.bat "-PvitureSdkDir=C:\path\to\VITURE_Android_SDK" :app:assembleDebug
+```
+
+This uses SDK 2.4.3 for `arm64-v8a` / `armeabi-v7a` and requires the NDK and CMake. The SDK itself is not included in this repository. Check the VITURE SDK and bundled components' license terms before using the SDK or distributing an APK. This integration is experimental: tracking and video have been verified on one Android device, but other environments and long-running use remain untested.
+
 ## 6. References
 
 - [dualsense-tester](https://github.com/daidr/dualsense-tester)
