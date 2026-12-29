@@ -123,6 +123,9 @@ export function vitureEulerToQuat(rollZ, pitchX, yawY) {
 }
 
 export function createVitureHidAdapter({ log, onTracking }) {
+  let controlDevice = null; // optional command-only HIDDevice (legacy models)
+  let imuDeviceConfirmed = false;
+  let inputListener = null;
   let reportCount = 0;
   let firstReport = true;
   let dropCounts = { length: 0, crc: 0, euler: 0, jump: 0 };
@@ -136,6 +139,7 @@ export function createVitureHidAdapter({ log, onTracking }) {
   let pro2PreviousTimestampNs = 0n;
 
   function reset() {
+    imuDeviceConfirmed = false;
     reportCount = 0;
     firstReport = true;
     dropCounts = { length: 0, crc: 0, euler: 0, jump: 0 };
@@ -403,5 +407,83 @@ export function createVitureHidAdapter({ log, onTracking }) {
     }
   }
 
-  return { parseReport, reset, sendImuEnable };
+  async function open(device, candidates, onInputReport) {
+    inputListener = onInputReport;
+
+    // Pro 2 has one V2 HID interface; do not use the legacy multi-interface discovery.
+    if (device.productId === VITURE_PRO_2_PID) {
+      reset();
+      device.addEventListener('inputreport', onInputReport);
+      if (!await sendImuEnable(device, true)) {
+        throw new Error('VITURE Pro 2 IMU enable failed');
+      }
+      return;
+    }
+
+    // Legacy devices discover the IMU interface and use the CRC-16 command.
+    // macOS and Windows may enumerate the indistinguishable MCU/IMU interfaces
+    // in different orders. Listen on both only until the first valid IMU packet
+    // identifies the input source; the other listener is then removed.
+    imuDeviceConfirmed = false;
+    controlDevice = findVitureControlDevice(candidates, device);
+    if (controlDevice && !controlDevice.opened) {
+      await controlDevice.open();
+      log('VITURE: opened second interface for IMU discovery');
+    }
+
+    const commandTargets = controlDevice ? [device, controlDevice] : [device];
+    for (const target of commandTargets) {
+      target.addEventListener('inputreport', onInputReport);
+    }
+
+    let enabled = false;
+    for (const target of commandTargets) {
+      enabled = await sendImuEnable(target, true) || enabled;
+    }
+    if (!enabled) throw new Error('VITURE IMU enable failed on all interfaces');
+  }
+
+  /** True for reports from either legacy interface while the IMU interface is still unknown. */
+  function acceptsDiscoveryReport(device, inputDevice) {
+    return device.vendorId === VITURE_VID &&
+      device.productId !== VITURE_PRO_2_PID &&
+      !imuDeviceConfirmed &&
+      (device === inputDevice || device === controlDevice);
+  }
+
+  /** Returns the confirmed IMU device when a legacy discovery report identifies it. */
+  function handleReport(device, reportId, view, inputDevice) {
+    if (device.productId === VITURE_PRO_2_PID) {
+      parseReport(reportId, view, device.productId);
+      return null;
+    }
+    if (!parseReport(reportId, view, device.productId) || imuDeviceConfirmed) return null;
+
+    controlDevice = device === inputDevice ? controlDevice : inputDevice;
+    imuDeviceConfirmed = true;
+    controlDevice?.removeEventListener('inputreport', inputListener);
+    log(`VITURE: IMU interface confirmed from valid packet; detached listener from ${controlDevice ? 'MCU interface' : 'no secondary interface'}`);
+    return device;
+  }
+
+  async function close(device) {
+    if (controlDevice) {
+      controlDevice.removeEventListener('inputreport', inputListener);
+      await sendImuEnable(controlDevice, false);
+      await controlDevice.close();
+      controlDevice = null;
+    }
+    await sendImuEnable(device, false);
+  }
+
+  return {
+    filters: VITURE_HID_FILTERS,
+    matches: device => device.vendorId === VITURE_VID,
+    pick: candidates => pickVitureImuDevice(candidates, log),
+    open,
+    acceptsDiscoveryReport,
+    handleReport,
+    close,
+    reset,
+  };
 }

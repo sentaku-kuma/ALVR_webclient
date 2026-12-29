@@ -120,5 +120,20 @@ export function createRayneoHidAdapter({ log, onTracking }) {
     });
   }
 
-  return { parseReport, reset };
+  async function open(device, candidates, onInputReport) {
+    // Display mode (Side-by-side) must be set manually by the user, same as XREAL/VITURE.
+    reset();
+    await sendRayneoImuOn(device, log);
+    device.addEventListener('inputreport', onInputReport);
+  }
+
+  return {
+    filters: RAYNEO_HID_FILTERS,
+    matches: device => device.vendorId === RAYNEO_VID,
+    pick: candidates => pickRayneoImuDevice(candidates),
+    open,
+    handleReport: (device, reportId, view) => parseReport(reportId, view),
+    close: device => sendRayneoImuOff(device, log),
+    reset,
+  };
 }

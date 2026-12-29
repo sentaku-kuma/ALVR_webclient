@@ -193,5 +193,20 @@ export function createXrealHidAdapter({ log, onTracking }) {
     });
   }
 
-  return { parseReport, reset };
+  async function open(device, candidates, onInputReport) {
+    // Without START_IMU_DATA (0x19) the device is completely silent; it does NOT auto-stream.
+    reset();
+    await sendXrealImuStart(device, log);
+    device.addEventListener('inputreport', onInputReport);
+  }
+
+  return {
+    filters: XREAL_HID_FILTERS,
+    matches: device => device.vendorId === XREAL_VID,
+    pick: candidates => pickXrealImuDevice(candidates, log),
+    open,
+    handleReport: (device, reportId, view) => parseReport(reportId, view),
+    close: device => sendXrealImuStop(device, log),
+    reset,
+  };
 }
