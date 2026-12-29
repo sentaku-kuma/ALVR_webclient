@@ -2,11 +2,8 @@ package com.alvr.webclient;
 
 import android.hardware.input.InputManager;
 import android.os.Build;
-import android.os.CombinedVibration;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.VibrationEffect;
-import android.os.VibratorManager;
 import android.util.Log;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -22,7 +19,6 @@ import java.util.Locale;
  *
  * Device detection: prefer VID/PID, with name matching as a fallback.
  * Touchpad: read SOURCE_TOUCHPAD MotionEvents.
- * Vibration: InputDevice.getVibratorManager() + CombinedVibration (API 31+).
  */
 public class DualSenseInputProcessor implements InputManager.InputDeviceListener {
 
@@ -329,31 +325,6 @@ public class DualSenseInputProcessor implements InputManager.InputDeviceListener
                 break;
         }
         sendState();
-    }
-
-    /**
-     * Processes haptics events from the ALVR server.
-     * Called from the IS_NATIVE_APP branch of client.js triggerHaptics().
-     *
-     * @param durationMs vibration duration (ms)
-     * @param amplitude  vibration intensity (0.0–1.0)
-     */
-    public void triggerHaptics(int durationMs, float amplitude) {
-        if (dsDeviceId < 0) return;
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;  // Not supported below API 31.
-
-        InputDevice device = inputManager.getInputDevice(dsDeviceId);
-        if (device == null) return;
-
-        // InputDevice.getVibratorManager() does not require the VIBRATE permission
-        // because it uses the device's own vibrator.
-        VibratorManager vm = device.getVibratorManager();
-        int strongAmp = Math.min(255, Math.max(1, Math.round(amplitude * 255)));
-
-        // CombinedVibration.createParallel() applies the same effect to all vibrators
-        // (the only factory method available in the public SDK).
-        VibrationEffect effect = VibrationEffect.createOneShot(durationMs, strongAmp);
-        vm.vibrate(CombinedVibration.createParallel(effect));
     }
 
     // ---- Internal helpers ----------------------------------------------------

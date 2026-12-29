@@ -1985,9 +1985,6 @@ function handleServerEvent(event) {
     case 'request_idr':
       requestIdr('server event');
       break;
-    case 'haptics':
-      triggerHaptics(event);
-      break;
     case 'restarting':
       log('Server is restarting; reconnecting in 3 s…');
       reconnectAfterServerRestart();
@@ -2865,30 +2862,6 @@ async function startPresentation() {
     doSendInit();
   }, 8000);
   _reconnectTimers.set('receiver-ready', readyTimeoutId);
-}
-
-// ---------------------------------------------------------------------------
-// Haptics (DualSense dual-rumble)
-// ---------------------------------------------------------------------------
-
-function triggerHaptics(event) {
-  // Native App: Android WebView does not expose DualSense through the Gamepad API, so use Java.
-  if (IS_NATIVE_APP) {
-    window.AlvrNativeBridge?.triggerHaptics?.(
-      event.duration_ms ?? 100,
-      event.amplitude   ?? 0.5
-    );
-    return;
-  }
-  const gamepads = navigator.getGamepads();
-  const gp = Array.from(gamepads).find(g => g && g.connected);
-  if (!gp?.vibrationActuator) return;
-
-  gp.vibrationActuator.playEffect('dual-rumble', {
-    duration:        event.duration_ms ?? 100,
-    strongMagnitude: event.amplitude   ?? 0.5,
-    weakMagnitude:   (event.amplitude  ?? 0.5) * 0.5,
-  }).catch(() => {});
 }
 
 // ---------------------------------------------------------------------------

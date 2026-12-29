@@ -99,16 +99,4 @@ public class AlvrClientBridge {
     public void stopMicCapture() {
         audioBridge.stop();
     }
-
-    /**
-     * Called by client.js triggerHaptics() when running in the native app.
-     * Forwards the haptics request to the connected DualSense via VibratorManager (API 31+).
-     *
-     * @param durationMs vibration duration in milliseconds
-     * @param amplitude  vibration intensity (0.0–1.0)
-     */
-    @JavascriptInterface
-    public void triggerHaptics(int durationMs, float amplitude) {
-        dsInputProcessor.triggerHaptics(durationMs, amplitude);
-    }
 }

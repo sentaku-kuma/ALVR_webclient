@@ -6,7 +6,7 @@
 //   - HTTP server for serving the Web Client static assets (HTML/JS/CSS)
 //   - WebSocket endpoint `/ws/video`    : streams H.264/HEVC/AV1 NAL units to the browser
 //   - WebSocket endpoint `/ws/tracking` : receives IMU + controller tracking data from the browser
-//   - WebSocket endpoint `/ws/events`   : pushes server-side events (haptics, IDR request, etc.)
+//   - WebSocket endpoint `/ws/events`   : pushes server-side events (IDR request, restart notice)
 //   - REST endpoint  GET  `/api/config`      : returns codec / resolution negotiation info
 //   - REST endpoint  GET  `/api/wt-fingerprint`: SHA-256 fingerprint of the WT certificate
 //   - REST endpoint  POST `/api/stats`   : receives client-side statistics
@@ -137,14 +137,6 @@ fn encode_video_frame(header: &VideoPacketHeader, payload: &[u8]) -> Vec<u8> {
 pub enum ClientEvent {
     /// Request the client to send an IDR frame (used after video glitch recovery).
     RequestIdr,
-    /// Haptic feedback for a controller.
-    Haptics {
-        /// "left" | "right"
-        hand: String,
-        duration_ms: u64,
-        frequency: f32,
-        amplitude: f32,
-    },
     /// Server is restarting; client should reconnect.
     Restarting,
 }
@@ -224,7 +216,7 @@ pub struct ClientStatsMessage {
 pub struct WebClientState {
     /// Broadcast channel for raw video frames: `(header, payload)`.
     pub video_sender: broadcast::Sender<(VideoPacketHeader, Vec<u8>)>,
-    /// Broadcast channel for server-side events (haptics, IDR, restart).
+    /// Broadcast channel for server-side events (IDR, restart).
     pub event_sender: broadcast::Sender<ClientEvent>,
     /// Latest decoder initialisation config (SPS/PPS), set by `set_video_config_nals`.
     pub decoder_config: Mutex<Option<DecoderInitializationConfig>>,
@@ -1535,24 +1527,6 @@ impl WebClientState {
         self.video_sender.send((header, nal_buffer)).ok();
     }
 
-    /// Send a haptics event to all connected browser clients.
-    pub fn send_haptics(
-        &self,
-        hand: &str,
-        duration: Duration,
-        frequency: f32,
-        amplitude: f32,
-    ) {
-        self.event_sender
-            .send(ClientEvent::Haptics {
-                hand: hand.to_owned(),
-                duration_ms: duration.as_millis() as u64,
-                frequency,
-                amplitude,
-            })
-            .ok();
-    }
-
     /// Notify all connected browser clients that the server is restarting.
     pub fn notify_restarting(&self) {
         self.event_sender.send(ClientEvent::Restarting).ok();
@@ -1986,7 +1960,7 @@ async fn run_webtransport_server(
 /// Handle a `/wt/control` WebTransport session opened by client.js.
 ///
 /// ## Server → Client  (one persistent unidirectional stream, type `WT_STREAM_CONFIG`)
-/// Newline-delimited JSON events (haptics, IDR requests, restart notices).
+/// Newline-delimited JSON events (IDR requests, restart notices).
 ///
 /// ## Client → Server  (QUIC datagrams)
 /// JSON `TrackingMessage` objects at ~90 Hz.
